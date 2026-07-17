@@ -2,6 +2,10 @@
 
 ## v1.1.24 - UNRELEASED
 
+### Changed
+
+- **aiken-lang**: `List<G1Element>` and `List<G2Element>` are now represented at runtime as raw typed builtin lists (`list<bls12_381_g1_element>` / `list<bls12_381_g2_element>`) instead of lists of data. Elements no longer pay a `bls12_381_gX_compress` on every list write and an `unBData` + `bls12_381_gX_uncompress` (~53M cpu for G1, under the default cost model) on every read, and the `multi_scalar_mul` builtins consume such lists directly with no conversion at the call site. At the `Data` boundary (record fields, datums/redeemers, `Data` casts and `expect`s), lists of BLS elements are still encoded as data lists of compressed points, converted element-wise in both directions, so on-chain data layouts are unchanged. @perturbing
+
 ### Fixed
 
 - **uplc**: Convert `bls12_381_g1_multi_scalar_mul` / `bls12_381_g2_multi_scalar_mul` arguments from Aiken's data-encoded lists to the typed `List<Int>` and `List<G1Element>` / `List<G2Element>` constants expected by the builtins, like already done for `write_bits`. Fixes [#1378](https://github.com/aiken-lang/aiken/issues/1378). @perturbing
