@@ -8,7 +8,10 @@ use crate::{
 use blst::{blst_p1, blst_p2};
 use indexmap::IndexMap;
 use itertools::{FoldWhile, Itertools};
-use pallas_primitives::conway::{BigInt, PlutusData};
+use pallas_primitives::{
+    Fragment,
+    conway::{BigInt, PlutusData},
+};
 use std::{cmp::Ordering, iter, ops::Neg, rc::Rc};
 use strum::IntoEnumIterator;
 
@@ -86,6 +89,44 @@ pub struct VarLookup {
     occurrences: usize,
     delays: usize,
     no_inline: bool,
+}
+
+/// Flat-encoded size, in bytes, above which a constant appearing at several
+/// sites is worth hoisting into a single binding: a variable reference costs
+/// 2-3 bytes and one CEK lookup, while every inlined copy costs the
+/// constant's full flat size.
+const CONSTANT_HOIST_THRESHOLD: usize = 8;
+
+/// Rough flat-encoded size of a constant, in bytes. Slight over- or
+/// under-estimation is fine: this only picks a side of
+/// [`CONSTANT_HOIST_THRESHOLD`].
+fn constant_flat_size(constant: &Constant) -> usize {
+    match constant {
+        // zigzag, then 7-bit chunks
+        Constant::Integer(i) => usize::try_from(i.bits() + 1).unwrap().div_ceil(7),
+        Constant::ByteString(b) => 2 + b.len() + b.len() / 255,
+        Constant::String(s) => 2 + s.len() + s.len() / 255,
+        Constant::Data(d) => {
+            2 + d
+                .encode_fragment()
+                .map(|bytes| bytes.len())
+                .unwrap_or_default()
+        }
+        Constant::ProtoList(_, items) => {
+            2 + items
+                .iter()
+                .map(|item| 1 + constant_flat_size(item))
+                .sum::<usize>()
+        }
+        Constant::ProtoPair(_, _, fst, snd) => {
+            3 + constant_flat_size(fst) + constant_flat_size(snd)
+        }
+        Constant::Bool(_) | Constant::Unit => 1,
+        // Not flat-serializable; hoisted by the bls381 compressor already.
+        Constant::Bls12_381G1Element(_)
+        | Constant::Bls12_381G2Element(_)
+        | Constant::Bls12_381MlResult(_) => 0,
+    }
 }
 
 impl VarLookup {
@@ -1188,6 +1229,74 @@ impl Term<Name> {
         context.node_count += 1;
     }
 
+    /// Counts occurrences of constants whose flat encoding exceeds
+    /// [`CONSTANT_HOIST_THRESHOLD`], so that repeated ones can be hoisted
+    /// into a single binding.
+    fn count_large_constants(&self, counts: &mut Vec<(Rc<Constant>, usize)>) {
+        match self {
+            Term::Constant(constant) => {
+                if constant_flat_size(constant) > CONSTANT_HOIST_THRESHOLD {
+                    if let Some(entry) = counts
+                        .iter_mut()
+                        .find(|(existing, _)| existing.as_ref() == constant.as_ref())
+                    {
+                        entry.1 += 1;
+                    } else {
+                        counts.push((constant.clone(), 1));
+                    }
+                }
+            }
+            Term::Delay(term) | Term::Force(term) => term.count_large_constants(counts),
+            Term::Lambda { body, .. } => body.count_large_constants(counts),
+            Term::Apply { function, argument } => {
+                function.count_large_constants(counts);
+                argument.count_large_constants(counts);
+            }
+            Term::Constr { fields, .. } => {
+                for field in fields {
+                    field.count_large_constants(counts);
+                }
+            }
+            Term::Case { constr, branches } => {
+                constr.count_large_constants(counts);
+                for branch in branches {
+                    branch.count_large_constants(counts);
+                }
+            }
+            Term::Var(_) | Term::Builtin(_) | Term::Error => (),
+        }
+    }
+
+    fn replace_constant_with_var(&mut self, target: &Constant, name: &str) {
+        match self {
+            Term::Constant(constant) if constant.as_ref() == target => {
+                *self = Term::var(name.to_string());
+            }
+            Term::Delay(term) | Term::Force(term) => {
+                Rc::make_mut(term).replace_constant_with_var(target, name);
+            }
+            Term::Lambda { body, .. } => {
+                Rc::make_mut(body).replace_constant_with_var(target, name);
+            }
+            Term::Apply { function, argument } => {
+                Rc::make_mut(function).replace_constant_with_var(target, name);
+                Rc::make_mut(argument).replace_constant_with_var(target, name);
+            }
+            Term::Constr { fields, .. } => {
+                for field in fields {
+                    field.replace_constant_with_var(target, name);
+                }
+            }
+            Term::Case { constr, branches } => {
+                Rc::make_mut(constr).replace_constant_with_var(target, name);
+                for branch in branches {
+                    branch.replace_constant_with_var(target, name);
+                }
+            }
+            Term::Constant(_) | Term::Var(_) | Term::Builtin(_) | Term::Error => (),
+        }
+    }
+
     fn substitute_var(&mut self, original: Rc<Name>, replace_with: &Term<Name>) {
         match self {
             Term::Var(name) if *name == original => {
@@ -1422,6 +1531,13 @@ impl Term<Name> {
                         // If it wraps a builtin with consts or arguments passed in then inline
                         Term::Lambda { .. } => arg_term.is_a_builtin_wrapper(),
                         // Inline smaller terms too
+                        //
+                        // NOTE: constants are inlined regardless of their size
+                        // — refusing to inline here would block downstream
+                        // constant folding. Repeated large constants that
+                        // survive optimization are deduplicated and hoisted
+                        // back into a single binding at the very end, by
+                        // hoist_large_constants.
                         Term::Constant(_) | Term::Var(_) | Term::Builtin(_) => true,
 
                         _ => false,
@@ -2634,6 +2750,8 @@ impl Program<Name> {
             program.term = program.term.data_list_to_integer_list();
         }
 
+        program = program.hoist_large_constants();
+
         let mut interner = CodeGenInterner::new();
 
         interner.program(&mut program);
@@ -2641,6 +2759,45 @@ impl Program<Name> {
         let program = Program::<NamedDeBruijn>::try_from(program).unwrap();
 
         Program::<Name>::try_from(program).unwrap()
+    }
+
+    /// Common-subexpression elimination for large constants: a constant whose
+    /// flat encoding is large (e.g. a 32-byte field modulus spliced in at
+    /// every use of a module constant) and which appears at several sites is
+    /// bound once at the top of the program, with all its occurrences
+    /// replaced by a variable reference. This runs once, after all inlining
+    /// passes, so nothing can propagate the constant back in.
+    fn hoist_large_constants(self) -> Self {
+        let mut counts: Vec<(Rc<Constant>, usize)> = vec![];
+
+        self.term.count_large_constants(&mut counts);
+
+        let hoistable = counts
+            .into_iter()
+            .filter(|(constant, occurrences)| {
+                // Compared to inlined copies, a hoisted constant saves
+                // (n - 1) copies of the constant and pays n variable
+                // references (2-3 bytes each) plus one lambda + apply.
+                (occurrences - 1) * constant_flat_size(constant) > occurrences * 3 + 8
+            })
+            .collect_vec();
+
+        let mut term = self.term;
+
+        for (index, (constant, _)) in hoistable.into_iter().enumerate() {
+            let name = format!("hoisted_constant_{index}");
+
+            term.replace_constant_with_var(&constant, &name);
+
+            term = term
+                .lambda(name)
+                .apply(Term::Constant(constant.as_ref().clone().into()));
+        }
+
+        Program {
+            version: self.version,
+            term,
+        }
     }
 
     // This one doesn't use the context since it's complicated and traverses the ast twice
