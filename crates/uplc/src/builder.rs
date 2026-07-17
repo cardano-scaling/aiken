@@ -10,8 +10,6 @@ pub const CONSTR_INDEX_EXPOSER: &str = "__constr_index_exposer";
 pub const EXPECT_ON_LIST: &str = "__expect_on_list";
 pub const INNER_EXPECT_ON_LIST: &str = "__inner_expect_on_list";
 pub const INDICES_CONVERTER: &str = "__indices_converter";
-pub const G1_ELEMENTS_CONVERTER: &str = "__g1_elements_converter";
-pub const G2_ELEMENTS_CONVERTER: &str = "__g2_elements_converter";
 
 impl<T> Term<T>
 where
@@ -593,18 +591,6 @@ impl Term<Name> {
     pub fn data_list_to_integer_list(self) -> Term<Name> {
         self.data_list_converter(INDICES_CONVERTER, Type::Integer, |head| {
             Term::un_i_data().apply(head)
-        })
-    }
-
-    pub fn data_list_to_g1_element_list(self) -> Term<Name> {
-        self.data_list_converter(G1_ELEMENTS_CONVERTER, Type::Bls12_381G1Element, |head| {
-            Term::bls12_381_g1_uncompress().apply(Term::un_b_data().apply(head))
-        })
-    }
-
-    pub fn data_list_to_g2_element_list(self) -> Term<Name> {
-        self.data_list_converter(G2_ELEMENTS_CONVERTER, Type::Bls12_381G2Element, |head| {
-            Term::bls12_381_g2_uncompress().apply(Term::un_b_data().apply(head))
         })
     }
 

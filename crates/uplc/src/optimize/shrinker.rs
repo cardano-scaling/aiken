@@ -1,10 +1,7 @@
 use super::interner::CodeGenInterner;
 use crate::{
     ast::{Constant, Data, Name, NamedDeBruijn, Program, Term, Type},
-    builder::{
-        CONSTR_FIELDS_EXPOSER, CONSTR_INDEX_EXPOSER, G1_ELEMENTS_CONVERTER, G2_ELEMENTS_CONVERTER,
-        INDICES_CONVERTER,
-    },
+    builder::{CONSTR_FIELDS_EXPOSER, CONSTR_INDEX_EXPOSER, INDICES_CONVERTER},
     builtins::DefaultFunction,
     machine::{cost_model::ExBudget, runtime::Compressable, value::from_pallas_bigint},
 };
@@ -982,14 +979,10 @@ pub struct Context {
     pub inlined_apply_ids: Vec<usize>,
     pub constants_to_flip: Vec<usize>,
     pub integer_list_args: Vec<usize>,
-    pub g1_element_list_args: Vec<usize>,
-    pub g2_element_list_args: Vec<usize>,
     pub builtins_map: IndexMap<DefaultFunction, ()>,
     pub blst_p1_list: Vec<blst_p1>,
     pub blst_p2_list: Vec<blst_p2>,
     pub integer_list_convert: bool,
-    pub g1_element_list_convert: bool,
-    pub g2_element_list_convert: bool,
     pub node_count: usize,
 }
 
@@ -1515,6 +1508,65 @@ impl Term<Name> {
                             Term::var(format!("blst_p2_index_{}", context.blst_p2_list.len() - 1));
                     }
                 }
+                // A non-empty constant list of BLS elements (e.g. an evaluated
+                // module constant) cannot be flat-serialized either; rebuild it
+                // by consing hoisted points onto the typed empty list.
+                Constant::ProtoList(tipo @ Type::Bls12_381G1Element, items)
+                    if !items.is_empty() =>
+                {
+                    let mut term = Term::Constant(Constant::ProtoList(tipo.clone(), vec![]).into());
+
+                    for item in items.iter().rev() {
+                        let Constant::Bls12_381G1Element(blst_p1) = item else {
+                            unreachable!();
+                        };
+
+                        let index = if let Some(index) = context
+                            .blst_p1_list
+                            .iter()
+                            .position(|item| item == blst_p1.as_ref())
+                        {
+                            index
+                        } else {
+                            context.blst_p1_list.push(*blst_p1.as_ref());
+                            context.blst_p1_list.len() - 1
+                        };
+
+                        term = Term::mk_cons()
+                            .apply(Term::var(format!("blst_p1_index_{index}")))
+                            .apply(term);
+                    }
+
+                    *self = term;
+                }
+                Constant::ProtoList(tipo @ Type::Bls12_381G2Element, items)
+                    if !items.is_empty() =>
+                {
+                    let mut term = Term::Constant(Constant::ProtoList(tipo.clone(), vec![]).into());
+
+                    for item in items.clone().iter().rev() {
+                        let Constant::Bls12_381G2Element(blst_p2) = item else {
+                            unreachable!();
+                        };
+
+                        let index = if let Some(index) = context
+                            .blst_p2_list
+                            .iter()
+                            .position(|item| item == blst_p2.as_ref())
+                        {
+                            index
+                        } else {
+                            context.blst_p2_list.push(*blst_p2.as_ref());
+                            context.blst_p2_list.len() - 1
+                        };
+
+                        term = Term::mk_cons()
+                            .apply(Term::var(format!("blst_p2_index_{index}")))
+                            .apply(term);
+                    }
+
+                    *self = term;
+                }
                 _ => (),
             }
         }
@@ -1757,14 +1809,11 @@ impl Term<Name> {
             }
         }
     }
-    // Aiken represents lists uniformly as lists of data: List<Int> is a
-    // list<data> of iData-wrapped integers, and List<G1Element> /
-    // List<G2Element> are list<data> of bData-wrapped *compressed* points.
-    // Some builtins (writeBits, bls12_381_gX_multiScalarMul) instead expect
-    // properly typed lists (list<integer>, list<bls12_381_gX_element> of
-    // native group elements), so we convert their arguments here: integers
-    // are unIData'ed, and points are unBData'ed and uncompressed back into
-    // group elements.
+    // List<Int> in Aiken is actually a list<data> of iData-wrapped integers.
+    // Some builtins (writeBits, and the bls12_381_gX_multiScalarMul scalars)
+    // instead expect a properly typed list<integer>, so we convert those
+    // arguments here. The multiScalarMul points arguments need no conversion:
+    // lists of BLS elements are already raw typed builtin lists.
     // Important: Only runs once and at the end.
     fn typed_list_convert_arg(
         &mut self,
@@ -1802,24 +1851,6 @@ impl Term<Name> {
                                 .apply(std::mem::replace(arg, Term::Error.force()));
                         }
                     }
-                } else if context.g1_element_list_args.contains(&id) {
-                    // BLS12-381 points cannot be represented as constants in a
-                    // serialized program, so they are always converted at
-                    // runtime, even when the list of (data-encoded) points is
-                    // a constant.
-                    context.g1_element_list_convert = true;
-
-                    let arg = Rc::make_mut(argument);
-
-                    *arg = Term::var(G1_ELEMENTS_CONVERTER)
-                        .apply(std::mem::replace(arg, Term::Error.force()));
-                } else if context.g2_element_list_args.contains(&id) {
-                    context.g2_element_list_convert = true;
-
-                    let arg = Rc::make_mut(argument);
-
-                    *arg = Term::var(G2_ELEMENTS_CONVERTER)
-                        .apply(std::mem::replace(arg, Term::Error.force()));
                 }
             }
 
@@ -1851,40 +1882,20 @@ impl Term<Name> {
                 func @ (DefaultFunction::Bls12_381_G1_MultiScalarMul
                 | DefaultFunction::Bls12_381_G2_MultiScalarMul),
             ) => {
-                let is_g1 = matches!(func, DefaultFunction::Bls12_381_G1_MultiScalarMul);
-
                 if arg_stack.is_empty() {
                     let func = *func;
 
                     context.integer_list_convert = true;
 
-                    let elements_converter = if is_g1 {
-                        context.g1_element_list_convert = true;
-
-                        G1_ELEMENTS_CONVERTER
-                    } else {
-                        context.g2_element_list_convert = true;
-
-                        G2_ELEMENTS_CONVERTER
-                    };
-
                     *self = Term::Builtin(func)
                         .apply(Term::var(INDICES_CONVERTER).apply(Term::var("__arg_1")))
-                        .apply(Term::var(elements_converter).apply(Term::var("__arg_2")))
+                        .apply(Term::var("__arg_2"))
                         .lambda("__arg_2")
                         .lambda("__arg_1")
                 } else {
-                    // args are in application order, so the last arg (points)
-                    // is popped first
-                    let Some(Args::Apply(points_id, _)) = arg_stack.pop() else {
-                        return;
-                    };
-
-                    if is_g1 {
-                        context.g1_element_list_args.push(points_id);
-                    } else {
-                        context.g2_element_list_args.push(points_id);
-                    }
+                    // args are in application order, so the last arg (the
+                    // points, which need no conversion) is popped first
+                    arg_stack.pop();
 
                     let Some(Args::Apply(scalars_id, _)) = arg_stack.pop() else {
                         return;
@@ -2460,14 +2471,10 @@ impl Program<Name> {
             inlined_apply_ids: vec![],
             constants_to_flip: vec![],
             integer_list_args: vec![],
-            g1_element_list_args: vec![],
-            g2_element_list_args: vec![],
             builtins_map: IndexMap::new(),
             blst_p1_list: vec![],
             blst_p2_list: vec![],
             integer_list_convert: false,
-            g1_element_list_convert: false,
-            g2_element_list_convert: false,
             node_count: 0,
         };
 
@@ -2600,14 +2607,6 @@ impl Program<Name> {
             program.term = program.term.data_list_to_integer_list();
         }
 
-        if context.g1_element_list_convert {
-            program.term = program.term.data_list_to_g1_element_list();
-        }
-
-        if context.g2_element_list_convert {
-            program.term = program.term.data_list_to_g2_element_list();
-        }
-
         program
     }
 
@@ -2633,14 +2632,6 @@ impl Program<Name> {
 
         if context.integer_list_convert {
             program.term = program.term.data_list_to_integer_list();
-        }
-
-        if context.g1_element_list_convert {
-            program.term = program.term.data_list_to_g1_element_list();
-        }
-
-        if context.g2_element_list_convert {
-            program.term = program.term.data_list_to_g2_element_list();
         }
 
         let mut interner = CodeGenInterner::new();
