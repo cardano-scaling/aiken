@@ -472,6 +472,175 @@ pub fn modify_cyclic_calls(
     });
 }
 
+/// Returns the UPLC element type when the given type is a BLS12-381 element.
+///
+/// Lists of BLS12-381 elements are represented as raw typed builtin lists
+/// (`list<bls12_381_g1_element>` / `list<bls12_381_g2_element>`) instead of
+/// lists of data, so that elements don't pay a compress on every write and
+/// an uncompress on every read. Their elements cross the Data boundary
+/// (records, datums, `Data` casts) through the element-wise folds below.
+pub fn bls_element_type(tipo: &Type) -> Option<UplcType> {
+    match tipo.get_uplc_type() {
+        Some(t @ (UplcType::Bls12_381G1Element | UplcType::Bls12_381G2Element)) => Some(t),
+        _ => None,
+    }
+}
+
+/// Returns the UPLC element type when the given type is a list of BLS12-381
+/// elements, i.e. a list represented as a raw typed builtin list.
+pub fn raw_bls_list_element(tipo: &Type) -> Option<UplcType> {
+    if tipo.is_list() && !tipo.is_map() {
+        tipo.get_inner_types()
+            .first()
+            .and_then(|t| bls_element_type(t))
+    } else {
+        None
+    }
+}
+
+pub fn empty_bls_list(element: &UplcType) -> Term<Name> {
+    Term::Constant(UplcConstant::ProtoList(element.clone(), vec![]).into())
+}
+
+fn bls_compress(element: &UplcType) -> Term<Name> {
+    match element {
+        UplcType::Bls12_381G1Element => Term::bls12_381_g1_compress(),
+        UplcType::Bls12_381G2Element => Term::bls12_381_g2_compress(),
+        _ => unreachable!("not a BLS12-381 element type"),
+    }
+}
+
+fn bls_uncompress(element: &UplcType) -> Term<Name> {
+    match element {
+        UplcType::Bls12_381G1Element => Term::bls12_381_g1_uncompress(),
+        UplcType::Bls12_381G2Element => Term::bls12_381_g2_uncompress(),
+        _ => unreachable!("not a BLS12-381 element type"),
+    }
+}
+
+/// Converts a list of data holding `bData(compress(point))` elements into a
+/// raw typed builtin list, uncompressing each element. Fails (hard) when an
+/// element is not a bytearray or not a valid compressed point.
+pub fn unwrap_bls_element_list(term: Term<Name>, element: &UplcType) -> Term<Name> {
+    let go = "__unwrap_bls_list";
+    let xs = "__bls_list";
+
+    let go_body = Term::var(xs)
+        .delayed_choose_list(
+            empty_bls_list(element),
+            Term::mk_cons()
+                .apply(
+                    bls_uncompress(element)
+                        .apply(Term::un_b_data().apply(Term::head_list().apply(Term::var(xs)))),
+                )
+                .apply(
+                    Term::var(go)
+                        .apply(Term::var(go))
+                        .apply(Term::tail_list().apply(Term::var(xs))),
+                ),
+        )
+        .lambda(xs)
+        .lambda(go);
+
+    Term::var(go)
+        .apply(Term::var(go))
+        .apply(Term::var(xs))
+        .lambda(xs)
+        .lambda(go)
+        .apply(go_body)
+        .apply(term)
+}
+
+/// Converts a raw typed builtin list of BLS12-381 elements into a list of
+/// data, compressing each element.
+pub fn wrap_bls_element_list(term: Term<Name>, element: &UplcType) -> Term<Name> {
+    let go = "__wrap_bls_list";
+    let xs = "__bls_list";
+
+    let go_body = Term::var(xs)
+        .delayed_choose_list(
+            Term::empty_list(),
+            Term::mk_cons()
+                .apply(
+                    Term::b_data()
+                        .apply(bls_compress(element).apply(Term::head_list().apply(Term::var(xs)))),
+                )
+                .apply(
+                    Term::var(go)
+                        .apply(Term::var(go))
+                        .apply(Term::tail_list().apply(Term::var(xs))),
+                ),
+        )
+        .lambda(xs)
+        .lambda(go);
+
+    Term::var(go)
+        .apply(Term::var(go))
+        .apply(Term::var(xs))
+        .lambda(xs)
+        .lambda(go)
+        .apply(go_body)
+        .apply(term)
+}
+
+/// Like [`unwrap_bls_element_list`], but in continuation-passing style so
+/// that an element which is not a bytearray branches to `otherwise` instead
+/// of failing. Uncompressing invalid point bytes still fails hard, like the
+/// scalar BLS soft-cast (see the note on [`softcast_data_to_type_otherwise`]).
+pub fn softcast_bls_element_list(
+    list: Term<Name>,
+    element: &UplcType,
+    callback: impl FnOnce(Term<Name>) -> Term<Name>,
+    otherwise_delayed: &Term<Name>,
+) -> Term<Name> {
+    let go = "__softcast_bls_list";
+    let kont = "__bls_kont";
+    let xs = "__bls_list";
+    let rest = "__bls_rest";
+    let converted = "__bls_converted";
+
+    let otherwise = otherwise_delayed.clone();
+
+    let go_body = Term::var(xs)
+        .delayed_choose_list(
+            Term::var(kont).apply(empty_bls_list(element)),
+            Term::head_list()
+                .apply(Term::var(xs))
+                .as_var("__bls_item", |item| {
+                    Term::choose_data_bytearray(
+                        item,
+                        |bytes| {
+                            Term::var(go)
+                                .apply(Term::var(go))
+                                .apply(
+                                    Term::var(kont)
+                                        .apply(
+                                            Term::mk_cons()
+                                                .apply(bls_uncompress(element).apply(bytes))
+                                                .apply(Term::var(rest)),
+                                        )
+                                        .lambda(rest),
+                                )
+                                .apply(Term::tail_list().apply(Term::var(xs)))
+                        },
+                        &otherwise,
+                    )
+                }),
+        )
+        .lambda(xs)
+        .lambda(kont)
+        .lambda(go);
+
+    Term::var(go)
+        .apply(Term::var(go))
+        .apply(callback(Term::var(converted)).lambda(converted))
+        .apply(Term::var(xs))
+        .lambda(xs)
+        .lambda(go)
+        .apply(go_body)
+        .apply(list)
+}
+
 pub fn known_data_to_type(
     term: Term<Name>,
     field_type: &Type,
@@ -488,7 +657,10 @@ pub fn known_data_to_type(
         Some(UplcType::String) => Term::decode_utf8().apply(Term::un_b_data().apply(term)),
         Some(UplcType::Unit) => Term::unit().lambda("_").apply(term),
         Some(UplcType::List(_)) if field_type.is_map() => Term::unmap_data().apply(term),
-        Some(UplcType::List(_)) => Term::unlist_data().apply(term),
+        Some(UplcType::List(_)) => match raw_bls_list_element(field_type) {
+            Some(element) => unwrap_bls_element_list(Term::unlist_data().apply(term), &element),
+            None => Term::unlist_data().apply(term),
+        },
         Some(UplcType::Pair(_, _)) => Term::mk_pair_data()
             .apply(Term::head_list().apply(Term::var("__list_data")))
             .apply(Term::head_list().apply(Term::tail_list().apply(Term::var("__list_data"))))
@@ -532,7 +704,10 @@ pub fn unknown_data_to_type(
         Some(UplcType::ByteString) => Term::un_b_data().apply(term),
         Some(UplcType::String) => Term::decode_utf8().apply(Term::un_b_data().apply(term)),
         Some(UplcType::List(_)) if field_type.is_map() => Term::unmap_data().apply(term),
-        Some(UplcType::List(_)) => Term::unlist_data().apply(term),
+        Some(UplcType::List(_)) => match raw_bls_list_element(field_type) {
+            Some(element) => unwrap_bls_element_list(Term::unlist_data().apply(term), &element),
+            None => Term::unlist_data().apply(term),
+        },
 
         Some(UplcType::Bls12_381G1Element) => {
             Term::bls12_381_g1_uncompress().apply(Term::un_b_data().apply(term))
@@ -634,7 +809,14 @@ pub fn softcast_data_to_type_otherwise(
             Term::choose_data_map(val, callback, &otherwise_delayed)
         }
 
-        Some(UplcType::List(_)) => Term::choose_data_list(val, callback, &otherwise_delayed),
+        Some(UplcType::List(_)) => match raw_bls_list_element(field_type) {
+            Some(element) => Term::choose_data_list(
+                val,
+                |list| softcast_bls_element_list(list, &element, callback, &otherwise_delayed),
+                &otherwise_delayed,
+            ),
+            None => Term::choose_data_list(val, callback, &otherwise_delayed),
+        },
 
         // TODO: Discuss if we should change this to error since it's not error safe
         Some(UplcType::Bls12_381G1Element) => Term::choose_data_bytearray(
@@ -760,7 +942,10 @@ pub fn convert_type_to_data(
         Some(UplcType::String) => Term::b_data().apply(Term::encode_utf8().apply(term)),
         Some(UplcType::ByteString) => Term::b_data().apply(term),
         Some(UplcType::List(_)) if field_type.is_map() => Term::map_data().apply(term),
-        Some(UplcType::List(_)) => Term::list_data().apply(term),
+        Some(UplcType::List(_)) => match raw_bls_list_element(field_type) {
+            Some(element) => Term::list_data().apply(wrap_bls_element_list(term, &element)),
+            None => Term::list_data().apply(term),
+        },
 
         Some(UplcType::Bls12_381G1Element) => {
             Term::b_data().apply(Term::bls12_381_g1_compress().apply(term))
@@ -860,7 +1045,9 @@ pub fn list_access_to_uplc(
     let head_item = |name, tipo: &Rc<Type>, tail_name: &str, then: Term<Name>| {
         if name == "_" {
             then
-        } else if tipo.is_pair() && is_list_accessor {
+        } else if (tipo.is_pair() || bls_element_type(tipo).is_some()) && is_list_accessor {
+            // Elements of maps (pairs) and of BLS12-381 element lists are
+            // stored raw, so there is nothing to unwrap.
             then.lambda(name)
                 .apply(Term::head_list().apply(Term::var(tail_name.to_string())))
         } else if matches!(expect_level, ExpectLevel::Full) {
@@ -1100,11 +1287,13 @@ pub fn special_case_builtin(
 
             if let [head, tail] = &args[..] {
                 Term::mk_cons()
-                    .apply(if arg_type.is_pair() {
-                        head.clone()
-                    } else {
-                        convert_type_to_data(head.clone(), &arg_type, data_types)
-                    })
+                    .apply(
+                        if arg_type.is_pair() || bls_element_type(&arg_type).is_some() {
+                            head.clone()
+                        } else {
+                            convert_type_to_data(head.clone(), &arg_type, data_types)
+                        },
+                    )
                     .apply(tail.clone())
             } else {
                 unreachable!("mk_cons has two arguments.");

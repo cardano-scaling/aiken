@@ -2145,7 +2145,12 @@ impl<'a> CodeGenerator<'a> {
 
                 let inner_list_type = &tipo.get_inner_types()[0];
 
-                if inner_list_type.is_data() {
+                if inner_list_type.is_data()
+                    // BLS12-381 element lists are converted (and thereby
+                    // checked) element-wise by the cast that binds them, so
+                    // there is no data left to validate here.
+                    || builder::bls_element_type(inner_list_type).is_some()
+                {
                     then
                 } else {
                     let list_name = format!("__list_span_{}_{}", location.start, location.end);
@@ -4008,6 +4013,25 @@ impl<'a> CodeGenerator<'a> {
                     let arg = arg_stack.pop().unwrap();
                     args.push(arg);
                 }
+
+                // BLS12-381 element lists are raw typed builtin lists; cons
+                // the raw elements onto a typed empty list. Constant folding
+                // is deliberately skipped since non-empty constant lists of
+                // BLS elements cannot be flat-serialized.
+                if let Some(element) = builder::raw_bls_list_element(&tipo) {
+                    let mut term = if tail {
+                        args.pop().unwrap()
+                    } else {
+                        builder::empty_bls_list(&element)
+                    };
+
+                    for arg in args.into_iter().rev() {
+                        term = Term::mk_cons().apply(arg).apply(term);
+                    }
+
+                    return Some(term);
+                }
+
                 let mut constants = vec![];
                 for arg in &args {
                     let maybe_const = extract_constant(arg);
@@ -4204,7 +4228,9 @@ impl<'a> CodeGenerator<'a> {
                     DefaultFunction::FstPair | DefaultFunction::SndPair => {
                         builder::undata_builtin(&func, count, ret_tipo, arg_vec, &self.data_types)
                     }
-                    DefaultFunction::HeadList if !tipo.is_pair() => {
+                    DefaultFunction::HeadList
+                        if !tipo.is_pair() && builder::bls_element_type(ret_tipo).is_none() =>
+                    {
                         builder::undata_builtin(&func, count, ret_tipo, arg_vec, &self.data_types)
                     }
                     _ => {
@@ -4303,9 +4329,22 @@ impl<'a> CodeGenerator<'a> {
                             Some(UplcType::List(_)) if left_tipo.is_map() => builtin
                                 .apply(Term::map_data().apply(left))
                                 .apply(Term::map_data().apply(right)),
+                            // For BLS12-381 element lists, convert_type_to_data
+                            // data-encodes (compresses) each element first;
+                            // compression is canonical so data equality
+                            // matches point equality. For other lists this is
+                            // plain list_data, as before.
                             Some(UplcType::List(_)) => builtin
-                                .apply(Term::list_data().apply(left))
-                                .apply(Term::list_data().apply(right)),
+                                .apply(builder::convert_type_to_data(
+                                    left,
+                                    &left_tipo,
+                                    &self.data_types,
+                                ))
+                                .apply(builder::convert_type_to_data(
+                                    right,
+                                    &left_tipo,
+                                    &self.data_types,
+                                )),
                             Some(UplcType::Pair(_, _)) => {
                                 builtin
                                     .apply(Term::map_data().apply(
