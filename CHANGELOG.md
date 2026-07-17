@@ -4,6 +4,7 @@
 
 ### Changed
 
+- **uplc**: Large constants (flat encoding above 8 bytes, e.g. a 32-byte field modulus or a baked-in bytestring) that appear at several sites after optimization are now hoisted into a single top-level binding, with all occurrences replaced by a variable reference. This keeps constant folding intact (constants are still inlined during optimization; the deduplication runs once at the end) while preventing script-size blowups: a Halo2 verifier with baked-in verification vectors shrinks from ~222 KiB to ~18 KiB, at no measurable execution-unit cost. @perturbing
 - **aiken-lang**: `List<G1Element>` and `List<G2Element>` are now represented at runtime as raw typed builtin lists (`list<bls12_381_g1_element>` / `list<bls12_381_g2_element>`) instead of lists of data. Elements no longer pay a `bls12_381_gX_compress` on every list write and an `unBData` + `bls12_381_gX_uncompress` (~53M cpu for G1, under the default cost model) on every read, and the `multi_scalar_mul` builtins consume such lists directly with no conversion at the call site. At the `Data` boundary (record fields, datums/redeemers, `Data` casts and `expect`s), lists of BLS elements are still encoded as data lists of compressed points, converted element-wise in both directions, so on-chain data layouts are unchanged. @perturbing
 
 ### Fixed
