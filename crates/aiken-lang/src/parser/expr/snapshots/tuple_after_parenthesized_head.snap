@@ -1,0 +1,52 @@
+---
+source: crates/aiken-lang/src/parser/expr/paren.rs
+description: "Code:\n\n( ( 1 + 2 ) * 3, 4, 5 )"
+---
+Tuple {
+    location: 0..23,
+    elems: [
+        BinOp {
+            location: 4..15,
+            name: MultInt,
+            left: BinOp {
+                location: 4..9,
+                name: AddInt,
+                left: UInt {
+                    location: 4..5,
+                    value: "1",
+                    base: Decimal {
+                        numeric_underscore: false,
+                    },
+                },
+                right: UInt {
+                    location: 8..9,
+                    value: "2",
+                    base: Decimal {
+                        numeric_underscore: false,
+                    },
+                },
+            },
+            right: UInt {
+                location: 14..15,
+                value: "3",
+                base: Decimal {
+                    numeric_underscore: false,
+                },
+            },
+        },
+        UInt {
+            location: 17..18,
+            value: "4",
+            base: Decimal {
+                numeric_underscore: false,
+            },
+        },
+        UInt {
+            location: 20..21,
+            value: "5",
+            base: Decimal {
+                numeric_underscore: false,
+            },
+        },
+    ],
+}

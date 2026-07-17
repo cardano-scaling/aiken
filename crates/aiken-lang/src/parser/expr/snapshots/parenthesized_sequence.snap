@@ -1,0 +1,48 @@
+---
+source: crates/aiken-lang/src/parser/expr/paren.rs
+description: "Code:\n\n(\n  let x = 4\n  x + 5\n)\n"
+---
+Sequence {
+    location: 4..21,
+    expressions: [
+        Assignment {
+            location: 4..13,
+            value: UInt {
+                location: 12..13,
+                value: "4",
+                base: Decimal {
+                    numeric_underscore: false,
+                },
+            },
+            patterns: [
+                AssignmentPattern {
+                    pattern: Var {
+                        location: 8..9,
+                        name: "x",
+                    },
+                    annotation: None,
+                    location: 8..9,
+                },
+            ],
+            kind: Let {
+                backpassing: false,
+            },
+            comment: None,
+        },
+        BinOp {
+            location: 16..21,
+            name: AddInt,
+            left: Var {
+                location: 16..17,
+                name: "x",
+            },
+            right: UInt {
+                location: 20..21,
+                value: "5",
+                base: Decimal {
+                    numeric_underscore: false,
+                },
+            },
+        },
+    ],
+}
