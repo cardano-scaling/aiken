@@ -17,16 +17,30 @@ pub fn parser(
             just(Token::RightParen),
         ),
     ))
-    .map_with_span(|e, span| {
-        if matches!(e, UntypedExpr::Assignment { .. }) {
-            UntypedExpr::Sequence {
-                location: span,
-                expressions: vec![e],
-            }
-        } else {
-            e
+    .map_with_span(wrap_assignment)
+}
+
+/// Like [`parser`], but only for braces-delimited blocks. Parenthesized
+/// blocks in expression position are handled by the `paren` parser, together
+/// with tuples, to avoid exponential backtracking on their common prefix
+/// (see #1377).
+pub fn braced_parser(
+    sequence: Recursive<'_, Token, UntypedExpr, ParseError>,
+) -> impl Parser<Token, UntypedExpr, Error = ParseError> + '_ {
+    sequence
+        .delimited_by(just(Token::LeftBrace), just(Token::RightBrace))
+        .map_with_span(wrap_assignment)
+}
+
+pub(crate) fn wrap_assignment(e: UntypedExpr, span: crate::ast::Span) -> UntypedExpr {
+    if matches!(e, UntypedExpr::Assignment { .. }) {
+        UntypedExpr::Sequence {
+            location: span,
+            expressions: vec![e],
         }
-    })
+    } else {
+        e
+    }
 }
 
 #[cfg(test)]
