@@ -5,6 +5,7 @@
 ### Fixed
 
 - **uplc**: Convert `bls12_381_g1_multi_scalar_mul` / `bls12_381_g2_multi_scalar_mul` arguments from Aiken's data-encoded lists to the typed `List<Int>` and `List<G1Element>` / `List<G2Element>` constants expected by the builtins, like already done for `write_bits`. Fixes [#1378](https://github.com/aiken-lang/aiken/issues/1378). @perturbing
+- **aiken-lang**: Parse tuples and parenthesized expressions as a single alternative, so that the parser no longer backtracks and re-parses the whole inner expression when encountering a parenthesized group. Parsing time was previously exponential in the nesting depth, hanging the compiler at around 24 chained binary operators. Fixes [#1377](https://github.com/aiken-lang/aiken/issues/1377). @perturbing
 
 ## v1.1.23 - 2026-06-26
 
